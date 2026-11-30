@@ -6,6 +6,8 @@ mod config;
 mod export_panel;
 mod hud;
 mod launch;
+mod macos_drop;
+mod project;
 mod shortcuts;
 mod waveform;
 

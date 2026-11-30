@@ -15,11 +15,37 @@ use beatcheck_edl::{
     export_csv, export_cut_list_edl, export_fcpxml, export_json, export_resolve_marker_edl,
     resolve_markers, ExportSettings,
 };
-use egui::{Margin, RichText, Stroke};
+use egui::{Align2, Color32, Margin, Pos2, Rect, RichText, Stroke, StrokeKind, Vec2};
+use std::future::Future;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
+
+struct RepaintWaker(egui::Context);
+
+impl Wake for RepaintWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.request_repaint();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.request_repaint();
+    }
+}
+
+enum PendingDialog {
+    OpenAudioOrProject(Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>),
+    OpenProjectOnly(Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>),
+    RelinkAudio(Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>),
+    SaveProject(Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>),
+    SaveExport {
+        future: Pin<Box<dyn Future<Output = Option<rfd::FileHandle>>>>,
+        data: String,
+    },
+}
 
 enum WorkerMessage {
     Progress(f32, String),
@@ -27,6 +53,19 @@ enum WorkerMessage {
         path: PathBuf,
         analysis: TrackAnalysis,
         stereo_pcm: Arc<Vec<f32>>,
+    },
+    ProjectLoaded {
+        project_path: PathBuf,
+        project: Box<crate::project::BeatCheckProject>,
+        resolved_audio: Option<PathBuf>,
+        audio_pcm: Option<(Arc<Vec<f32>>, u32, f64)>,
+        audio_error: Option<String>,
+    },
+    AudioRelinked {
+        audio_path: PathBuf,
+        stereo_pcm: Arc<Vec<f32>>,
+        sample_rate: u32,
+        duration_sec: f64,
     },
     Error(String),
 }
@@ -72,6 +111,17 @@ pub struct BeatCheckApp {
     // Automatic debounced preference persistence (beatcheck.toml)
     last_saved_config: PortableConfig,
     pending_save_since: Option<Instant>,
+
+    // Non-blocking native Open/Save dialog future (avoids nested modal run-loop crashes on macOS)
+    pending_dialog: Option<PendingDialog>,
+
+    // Most recently hovered drag-and-drop files (kept briefly while fade-out animates)
+    last_hovered_files: Vec<PathBuf>,
+
+    // Active BeatCheck project (.beatcheck) state
+    current_project_path: Option<PathBuf>,
+    project_dirty: bool,
+    audio_missing: bool,
 }
 
 impl BeatCheckApp {
@@ -81,6 +131,7 @@ impl BeatCheckApp {
         initial_file: Option<PathBuf>,
     ) -> Self {
         brand::configure_brand_theme(&cc.egui_ctx);
+        crate::macos_drop::install(cc);
 
         let cfg = PortableConfig::load_portable();
         if let Some(dev_name) = cfg.audio_output_device.clone() {
@@ -129,11 +180,16 @@ impl BeatCheckApp {
             shortcuts_ui: ShortcutsPageState::default(),
             last_saved_config: PortableConfig::default(),
             pending_save_since: None,
+            pending_dialog: None,
+            last_hovered_files: Vec::new(),
+            current_project_path: None,
+            project_dirty: false,
+            audio_missing: false,
         };
         app.last_saved_config = app.current_config();
 
         if let Some(path) = initial_file {
-            app.start_loading_file(path);
+            app.start_opening_path(path);
         }
         app
     }
@@ -260,6 +316,103 @@ impl BeatCheckApp {
         }
     }
 
+    fn start_opening_path(&mut self, path: PathBuf) {
+        if crate::project::is_project_path(&path) {
+            self.start_loading_project(path);
+        } else {
+            self.start_loading_file(path);
+        }
+    }
+
+    fn start_loading_project(&mut self, project_path: PathBuf) {
+        self.shortcuts_page_open = false;
+        self.shortcuts_ui.capturing = None;
+        self.player.set_playing(false);
+        self.loading_filename = project_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("BeatCheck Project")
+            .to_string();
+        self.loading_progress = 0.15;
+        self.loading_stage = "Loading BeatCheck project...".to_string();
+        if self.player.stream_error().is_none() {
+            self.status_message = None;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        self.worker_rx = Some(rx);
+
+        std::thread::spawn(move || {
+            let project = match crate::project::BeatCheckProject::load_from_path(&project_path) {
+                Ok(p) => p,
+                Err(err) => {
+                    let _ = tx.send(WorkerMessage::Error(err));
+                    return;
+                }
+            };
+
+            let _ = tx.send(WorkerMessage::Progress(
+                0.45,
+                "Decoding project audio stream...".into(),
+            ));
+
+            let resolved_audio = project.resolve_audio_path(&project_path);
+            let (audio_pcm, audio_error) = match &resolved_audio {
+                Some(audio_path) => match decode_audio_file(audio_path) {
+                    Ok(decoded) => (
+                        Some((
+                            Arc::new(decoded.stereo_pcm),
+                            decoded.sample_rate,
+                            decoded.duration_sec,
+                        )),
+                        None,
+                    ),
+                    Err(err) => (None, Some(err.to_string())),
+                },
+                None => (None, None),
+            };
+
+            let _ = tx.send(WorkerMessage::Progress(0.95, "Restoring markers...".into()));
+            let _ = tx.send(WorkerMessage::ProjectLoaded {
+                project_path,
+                project: Box::new(project),
+                resolved_audio,
+                audio_pcm,
+                audio_error,
+            });
+        });
+    }
+
+    fn start_relinking_audio(&mut self, audio_path: PathBuf) {
+        self.player.set_playing(false);
+        self.loading_filename = audio_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Audio Track")
+            .to_string();
+        self.loading_progress = 0.25;
+        self.loading_stage = "Relinking audio track...".to_string();
+
+        let (tx, rx) = mpsc::channel();
+        self.worker_rx = Some(rx);
+
+        std::thread::spawn(move || match decode_audio_file(&audio_path) {
+            Ok(decoded) => {
+                let _ = tx.send(WorkerMessage::AudioRelinked {
+                    audio_path,
+                    stereo_pcm: Arc::new(decoded.stereo_pcm),
+                    sample_rate: decoded.sample_rate,
+                    duration_sec: decoded.duration_sec,
+                });
+            }
+            Err(err) => {
+                let _ = tx.send(WorkerMessage::Error(format!(
+                    "Failed to decode relinked audio: {err}"
+                )));
+            }
+        });
+    }
+
     fn start_loading_file(&mut self, path: PathBuf) {
         self.shortcuts_page_open = false;
         self.shortcuts_ui.capturing = None;
@@ -341,6 +494,123 @@ impl BeatCheckApp {
                         }
                         self.original_track = Some(analysis.clone());
                         self.track = Some(analysis);
+                        self.current_project_path = None;
+                        self.project_dirty = false;
+                        self.audio_missing = false;
+                        finished = true;
+                    }
+                    WorkerMessage::ProjectLoaded {
+                        project_path,
+                        project,
+                        resolved_audio,
+                        audio_pcm,
+                        audio_error,
+                    } => {
+                        let crate::project::BeatCheckProject {
+                            mut track,
+                            original_track,
+                            export,
+                            ..
+                        } = *project;
+
+                        if let Some(audio_path) = &resolved_audio {
+                            track.file_path = audio_path.display().to_string();
+                        }
+
+                        self.export = export;
+                        let active_clicks = self.visible_marks_for_audio(&track);
+
+                        if let Some((stereo_pcm, sample_rate, duration_sec)) = audio_pcm {
+                            self.player.load_track(
+                                stereo_pcm,
+                                sample_rate,
+                                duration_sec,
+                                &active_clicks,
+                            );
+                            self.player
+                                .set_loop_range(track.in_point_sec, track.out_point_sec);
+                            self.audio_missing = false;
+                        } else {
+                            self.player.load_track(
+                                Arc::new(Vec::new()),
+                                track.sample_rate.max(1),
+                                track.duration_sec,
+                                &active_clicks,
+                            );
+                            self.audio_missing = true;
+                        }
+
+                        self.wf_state = WaveformState::default();
+                        self.history.clear();
+                        self.drop_drag_undo_pushed = false;
+
+                        let proj_label = project_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Project");
+                        if let Some(err) = audio_error {
+                            self.status_message = Some((
+                                format!("Opened {proj_label} (audio decode error: {err} — click Relink Audio)"),
+                                true,
+                            ));
+                        } else if self.audio_missing {
+                            self.status_message = Some((
+                                format!("Opened {proj_label} ({} marks) — audio file not found, click Relink Audio for playback", track.marks.len()),
+                                true,
+                            ));
+                        } else if let Some(err) = self.player.stream_error() {
+                            self.status_message = Some((format!("Audio error: {err}"), true));
+                        } else {
+                            self.status_message = Some((
+                                format!(
+                                    "Opened {proj_label} · {:.1} BPM ({}) · {} marks · {}",
+                                    track.active_bpm,
+                                    track.active_time_sig,
+                                    track.marks.len(),
+                                    self.export.frame_rate.label()
+                                ),
+                                false,
+                            ));
+                        }
+
+                        self.original_track = original_track.or_else(|| Some(track.clone()));
+                        self.track = Some(track);
+                        self.current_project_path = Some(project_path.clone());
+                        self.project_dirty = false;
+                        completed_path = Some(project_path);
+                        finished = true;
+                    }
+                    WorkerMessage::AudioRelinked {
+                        audio_path,
+                        stereo_pcm,
+                        sample_rate,
+                        duration_sec,
+                    } => {
+                        if let Some(track) = self.track.as_mut() {
+                            track.file_path = audio_path.display().to_string();
+                            track.sample_rate = sample_rate;
+                        }
+                        if let Some(track) = &self.track {
+                            let active_clicks = self.visible_marks_for_audio(track);
+                            self.player.load_track(
+                                stereo_pcm,
+                                sample_rate,
+                                duration_sec,
+                                &active_clicks,
+                            );
+                            self.player
+                                .set_loop_range(track.in_point_sec, track.out_point_sec);
+                        }
+                        self.audio_missing = false;
+                        self.project_dirty = true;
+                        let name = audio_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("audio");
+                        self.status_message = Some((
+                            format!("Relinked audio: {name} (press Save to update project)"),
+                            false,
+                        ));
                         finished = true;
                     }
                     WorkerMessage::Error(err) => {
@@ -358,13 +628,218 @@ impl BeatCheckApp {
         }
     }
 
-    fn open_file_dialog(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Import Audio Track")
-            .add_filter("Audio Files", &["mp3", "wav", "flac", "ogg", "m4a", "aac"])
-            .pick_file()
+    fn open_file_dialog(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        if self.pending_dialog.is_some() {
+            return;
+        }
+        let fut = rfd::AsyncFileDialog::new()
+            .set_title("Open Audio Track or BeatCheck Project")
+            .add_filter(
+                "Audio & Projects",
+                crate::macos_drop::SUPPORTED_OPEN_EXTENSIONS,
+            )
+            .add_filter("Audio Files", crate::macos_drop::SUPPORTED_AUDIO_EXTENSIONS)
+            .add_filter(
+                "BeatCheck Projects",
+                &[crate::project::PROJECT_EXTENSION],
+            )
+            .set_parent(frame)
+            .pick_file();
+        self.pending_dialog = Some(PendingDialog::OpenAudioOrProject(Box::pin(fut)));
+        self.poll_pending_dialog(ctx);
+    }
+
+    fn open_project_dialog(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        if self.pending_dialog.is_some() {
+            return;
+        }
+        let fut = rfd::AsyncFileDialog::new()
+            .set_title("Open BeatCheck Project")
+            .add_filter(
+                "BeatCheck Projects",
+                &[crate::project::PROJECT_EXTENSION],
+            )
+            .set_parent(frame)
+            .pick_file();
+        self.pending_dialog = Some(PendingDialog::OpenProjectOnly(Box::pin(fut)));
+        self.poll_pending_dialog(ctx);
+    }
+
+    fn open_relink_audio_dialog(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        if self.pending_dialog.is_some() || self.track.is_none() {
+            return;
+        }
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title("Relink Audio File for Project")
+            .add_filter("Audio Files", crate::macos_drop::SUPPORTED_AUDIO_EXTENSIONS)
+            .set_parent(frame);
+        if let Some(dir) = self
+            .current_project_path
+            .as_deref()
+            .and_then(|p| p.parent())
         {
-            self.start_loading_file(path);
+            dialog = dialog.set_directory(dir);
+        }
+        self.pending_dialog = Some(PendingDialog::RelinkAudio(Box::pin(dialog.pick_file())));
+        self.poll_pending_dialog(ctx);
+    }
+
+    fn save_project_quick(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        if self.track.is_none() {
+            return;
+        }
+        if let Some(path) = self.current_project_path.clone() {
+            self.write_project_to_path(path);
+        } else {
+            self.open_save_project_dialog(frame, ctx);
+        }
+    }
+
+    fn open_save_project_dialog(&mut self, frame: &eframe::Frame, ctx: &egui::Context) {
+        let Some(track) = &self.track else { return };
+        if self.pending_dialog.is_some() {
+            return;
+        }
+        let default_name = self
+            .current_project_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                format!("{}.{}", track.title, crate::project::PROJECT_EXTENSION)
+            });
+
+        let mut dialog = rfd::AsyncFileDialog::new()
+            .set_title("Save BeatCheck Project")
+            .set_file_name(&default_name)
+            .add_filter(
+                "BeatCheck Project",
+                &[crate::project::PROJECT_EXTENSION],
+            )
+            .set_parent(frame);
+
+        let initial_dir = self
+            .current_project_path
+            .as_deref()
+            .and_then(|p| p.parent())
+            .or_else(|| std::path::Path::new(&track.file_path).parent());
+        if let Some(dir) = initial_dir {
+            if dir.is_dir() {
+                dialog = dialog.set_directory(dir);
+            }
+        }
+
+        self.pending_dialog = Some(PendingDialog::SaveProject(Box::pin(dialog.save_file())));
+        self.poll_pending_dialog(ctx);
+    }
+
+    fn write_project_to_path(&mut self, path: PathBuf) {
+        let Some(track) = &self.track else { return };
+        let project = crate::project::BeatCheckProject::new(
+            &path,
+            track,
+            self.original_track.as_ref(),
+            &self.export,
+        );
+        match project.save_to_path(&path) {
+            Ok(saved_path) => {
+                let label = saved_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("project.beatcheck")
+                    .to_string();
+                let count = track.marks.len();
+                self.current_project_path = Some(saved_path.clone());
+                self.project_dirty = false;
+                self.record_recent_file(&saved_path);
+                self.status_message = Some((
+                    format!(
+                        "Saved project {label} · {count} marks · {}",
+                        self.export.frame_rate.label()
+                    ),
+                    false,
+                ));
+            }
+            Err(err) => {
+                self.status_message = Some((format!("Project save error: {err}"), true));
+            }
+        }
+    }
+
+    fn poll_pending_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.pending_dialog.take() else {
+            return;
+        };
+        let waker = Waker::from(Arc::new(RepaintWaker(ctx.clone())));
+        let mut cx = TaskContext::from_waker(&waker);
+
+        match &mut dialog {
+            PendingDialog::OpenAudioOrProject(fut) => match fut.as_mut().poll(&mut cx) {
+                Poll::Pending => {
+                    self.pending_dialog = Some(dialog);
+                }
+                Poll::Ready(Some(handle)) => {
+                    self.start_opening_path(handle.path().to_path_buf());
+                }
+                Poll::Ready(None) => {}
+            },
+            PendingDialog::OpenProjectOnly(fut) => match fut.as_mut().poll(&mut cx) {
+                Poll::Pending => {
+                    self.pending_dialog = Some(dialog);
+                }
+                Poll::Ready(Some(handle)) => {
+                    self.start_loading_project(handle.path().to_path_buf());
+                }
+                Poll::Ready(None) => {}
+            },
+            PendingDialog::RelinkAudio(fut) => match fut.as_mut().poll(&mut cx) {
+                Poll::Pending => {
+                    self.pending_dialog = Some(dialog);
+                }
+                Poll::Ready(Some(handle)) => {
+                    self.start_relinking_audio(handle.path().to_path_buf());
+                }
+                Poll::Ready(None) => {}
+            },
+            PendingDialog::SaveProject(fut) => match fut.as_mut().poll(&mut cx) {
+                Poll::Pending => {
+                    self.pending_dialog = Some(dialog);
+                }
+                Poll::Ready(Some(handle)) => {
+                    self.write_project_to_path(handle.path().to_path_buf());
+                }
+                Poll::Ready(None) => {}
+            },
+            PendingDialog::SaveExport { future, data } => match future.as_mut().poll(&mut cx) {
+                Poll::Pending => {
+                    self.pending_dialog = Some(dialog);
+                }
+                Poll::Ready(Some(handle)) => {
+                    let path = handle.path().to_path_buf();
+                    match std::fs::write(&path, data.as_bytes()) {
+                        Ok(()) => {
+                            let file_label = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("file");
+                            self.status_message = Some((
+                                format!(
+                                    "Exported {} · {} · {}",
+                                    file_label,
+                                    self.export.frame_rate.label(),
+                                    self.export.start_timecode
+                                ),
+                                false,
+                            ));
+                        }
+                        Err(err) => {
+                            self.status_message = Some((format!("Save error: {err}"), true));
+                        }
+                    }
+                }
+                Poll::Ready(None) => {}
+            },
         }
     }
 
@@ -453,6 +928,7 @@ impl BeatCheckApp {
                 ));
             }
         }
+        self.project_dirty = true;
         self.sync_audio_clicks();
     }
 
@@ -477,6 +953,7 @@ impl BeatCheckApp {
             ));
         }
         if let Some(tc) = added_tc {
+            self.project_dirty = true;
             self.sync_audio_clicks();
             self.status_message = Some((
                 format!(
@@ -506,6 +983,7 @@ impl BeatCheckApp {
             self.wf_state.clear_selection();
         }
         if removed > 0 {
+            self.project_dirty = true;
             self.sync_audio_clicks();
             let undo_lbl = self.shortcuts.short_label(ShortcutAction::Undo);
             let msg = if removed == 1 {
@@ -534,6 +1012,7 @@ impl BeatCheckApp {
             }
         }
         if changed > 0 {
+            self.project_dirty = true;
             self.sync_audio_clicks();
             let undo_lbl = self.shortcuts.short_label(ShortcutAction::Undo);
             self.status_message = Some((
@@ -554,6 +1033,7 @@ impl BeatCheckApp {
             self.wf_state.clear_selection();
             self.player
                 .set_loop_range(track.in_point_sec, track.out_point_sec);
+            self.project_dirty = true;
             self.sync_audio_clicks();
             self.status_message = Some((
                 format!(
@@ -565,7 +1045,7 @@ impl BeatCheckApp {
         }
     }
 
-    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context) {
+    fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.shortcuts_page_open
             || self.preview_open
             || ctx.wants_keyboard_input()
@@ -592,6 +1072,8 @@ impl BeatCheckApp {
             delete_mark,
             select_all_marks,
             open_file,
+            save_project,
+            save_project_as,
             undo,
             redo,
             add_key,
@@ -624,6 +1106,8 @@ impl BeatCheckApp {
                 kb.is_pressed(ShortcutAction::DeleteSelectedMark, i),
                 kb.is_pressed(ShortcutAction::SelectAllMarks, i),
                 kb.is_pressed(ShortcutAction::OpenFile, i),
+                kb.is_pressed(ShortcutAction::SaveProject, i),
+                kb.is_pressed(ShortcutAction::SaveProjectAs, i),
                 kb.is_pressed(ShortcutAction::Undo, i),
                 kb.is_pressed(ShortcutAction::Redo, i),
                 mark_key,
@@ -631,7 +1115,7 @@ impl BeatCheckApp {
         });
 
         if open_file {
-            self.open_file_dialog();
+            self.open_file_dialog(frame, ctx);
         }
         if toggle_inspector {
             self.drawer_open = !self.drawer_open;
@@ -641,6 +1125,11 @@ impl BeatCheckApp {
         }
         if self.track.is_none() || self.worker_rx.is_some() {
             return;
+        }
+        if save_project_as {
+            self.open_save_project_dialog(frame, ctx);
+        } else if save_project {
+            self.save_project_quick(frame, ctx);
         }
         if select_all_marks {
             self.select_all_visible_marks();
@@ -771,6 +1260,7 @@ impl BeatCheckApp {
                     applied_bpm = Some(track.active_bpm);
                 }
                 if let Some(abpm) = applied_bpm {
+                    self.project_dirty = true;
                     self.sync_audio_clicks();
                     self.status_message = Some((format!("Tap tempo locked: {:.1} BPM", abpm), false));
                 }
@@ -790,6 +1280,7 @@ impl BeatCheckApp {
         if undone {
             self.wf_state.cancel_active_gestures();
             self.validate_selected_mark();
+            self.project_dirty = true;
             self.sync_audio_clicks();
             self.status_message = Some(("Undid last change".into(), false));
         }
@@ -807,63 +1298,276 @@ impl BeatCheckApp {
         if redone {
             self.wf_state.cancel_active_gestures();
             self.validate_selected_mark();
+            self.project_dirty = true;
             self.sync_audio_clicks();
             self.status_message = Some(("Redid change".into(), false));
         }
     }
 
-    fn run_export(&mut self, ext: &str, default_suffix: &str, content: Result<String, String>) {
+    fn run_export(
+        &mut self,
+        frame: &eframe::Frame,
+        ctx: &egui::Context,
+        ext: &str,
+        default_suffix: &str,
+        content: Result<String, String>,
+    ) {
         let Some(track) = &self.track else { return };
+        if self.pending_dialog.is_some() {
+            return;
+        }
         match content {
             Ok(data) => {
                 let default_name = format!("{}_{}.{}", track.title, default_suffix, ext);
-                if let Some(path) = rfd::FileDialog::new()
+                let fut = rfd::AsyncFileDialog::new()
                     .set_file_name(&default_name)
                     .add_filter(ext.to_uppercase(), &[ext])
-                    .save_file()
-                {
-                    match std::fs::write(&path, data) {
-                        Ok(()) => {
-                            let file_label = path
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("file");
-                            self.status_message = Some((
-                                format!(
-                                    "Exported {} · {} · {}",
-                                    file_label,
-                                    self.export.frame_rate.label(),
-                                    self.export.start_timecode
-                                ),
-                                false,
-                            ));
-                        }
-                        Err(err) => {
-                            self.status_message = Some((format!("Save error: {err}"), true));
-                        }
-                    }
-                }
+                    .set_parent(frame)
+                    .save_file();
+                self.pending_dialog = Some(PendingDialog::SaveExport {
+                    future: Box::pin(fut),
+                    data,
+                });
+                self.poll_pending_dialog(ctx);
             }
             Err(err) => {
                 self.status_message = Some((format!("Export error: {err}"), true));
             }
         }
     }
+
+    /// Full-window drag-and-drop overlay: dotted rounded border around the app with a
+    /// centered file icon and filename badge.
+    fn draw_file_drag_overlay(
+        ctx: &egui::Context,
+        is_hovering: bool,
+        hovered_files: &[PathBuf],
+    ) {
+        let alpha =
+            ctx.animate_bool_responsive(egui::Id::new("file_drag_overlay_anim"), is_hovering);
+        if alpha <= 0.01 {
+            return;
+        }
+
+        let screen = ctx.screen_rect();
+        let painter = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("file_drag_drop_overlay"),
+        ));
+
+        let any_known_path = !hovered_files.is_empty();
+        let supported_file = hovered_files
+            .iter()
+            .find(|p| crate::macos_drop::is_supported_drop_path(p));
+        let is_project_hover = supported_file
+            .is_some_and(|p| crate::project::is_project_path(p));
+        let is_unsupported = any_known_path && supported_file.is_none();
+
+        let accent = if is_unsupported {
+            brand::ERROR
+        } else {
+            brand::HIGHLIGHT
+        };
+        let border_col = Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            (235.0 * alpha) as u8,
+        );
+        let fill_col = Color32::from_rgba_unmultiplied(8, 8, 12, (208.0 * alpha) as u8);
+        let tint_col = Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            (18.0 * alpha) as u8,
+        );
+
+        // 1. Full-app obsidian scrim + subtle accent wash
+        painter.rect_filled(screen, 0.0, fill_col);
+        let inset_rect = screen.shrink(18.0);
+        if inset_rect.width() > 40.0 && inset_rect.height() > 40.0 {
+            painter.rect_filled(inset_rect, 18.0, tint_col);
+
+            // 2. Dotted / dashed rounded border around the entire app
+            brand::paint_dashed_rounded_rect(
+                &painter,
+                inset_rect,
+                18.0,
+                10.0,
+                8.0,
+                Stroke::new(2.5, border_col),
+            );
+        }
+
+        // 3. Centered file icon medallion + crisp drop prompt
+        let center = screen.center();
+        let badge_size = Vec2::splat(92.0);
+        let badge_center = Pos2::new(center.x, center.y - 26.0);
+        let badge_rect = Rect::from_center_size(badge_center, badge_size);
+
+        let badge_fill = Color32::from_rgba_unmultiplied(
+            brand::PANEL.r(),
+            brand::PANEL.g(),
+            brand::PANEL.b(),
+            (242.0 * alpha) as u8,
+        );
+        let badge_glow = Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            (46.0 * alpha) as u8,
+        );
+        painter.rect_filled(badge_rect, 22.0, badge_fill);
+        painter.rect_filled(badge_rect, 22.0, badge_glow);
+        painter.rect_stroke(
+            badge_rect,
+            22.0,
+            Stroke::new(1.5, border_col),
+            StrokeKind::Inside,
+        );
+
+        let icon_col = Color32::from_rgba_unmultiplied(
+            brand::LAVENDER.r(),
+            brand::LAVENDER.g(),
+            brand::LAVENDER.b(),
+            (255.0 * alpha) as u8,
+        );
+        let icon_rect = Rect::from_center_size(badge_center, Vec2::splat(52.0));
+        brand::paint_stroke_icon(&painter, icon_rect, StrokeIcon::AudioFile, icon_col);
+
+        let title = if is_unsupported {
+            "Unsupported File Format"
+        } else if is_project_hover {
+            "Drop BeatCheck Project to Open"
+        } else {
+            "Drop Audio File to Analyze"
+        };
+        let title_col = Color32::from_rgba_unmultiplied(
+            brand::TEXT.r(),
+            brand::TEXT.g(),
+            brand::TEXT.b(),
+            (255.0 * alpha) as u8,
+        );
+        painter.text(
+            Pos2::new(center.x, badge_rect.bottom() + 26.0),
+            Align2::CENTER_CENTER,
+            title,
+            brand::font_display_bold(20.0),
+            title_col,
+        );
+
+        let display_path = supported_file.or_else(|| hovered_files.first());
+        let mut next_y = badge_rect.bottom() + 56.0;
+        if let Some(path) = display_path {
+            if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
+                let display_name = if name.chars().count() > 48 {
+                    let prefix: String = name.chars().take(47).collect();
+                    format!("{prefix}…")
+                } else {
+                    name.to_string()
+                };
+                let galley = painter.layout_no_wrap(
+                    display_name,
+                    brand::font_mono_bold(12.5),
+                    icon_col,
+                );
+                let pill_size = Vec2::new(galley.size().x + 24.0, galley.size().y + 12.0);
+                let pill_rect = Rect::from_center_size(Pos2::new(center.x, next_y), pill_size);
+                painter.rect_filled(pill_rect, 8.0, badge_fill);
+                painter.rect_stroke(
+                    pill_rect,
+                    8.0,
+                    Stroke::new(1.0, border_col),
+                    StrokeKind::Inside,
+                );
+                painter.galley(
+                    Pos2::new(
+                        pill_rect.center().x - galley.size().x * 0.5,
+                        pill_rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    icon_col,
+                );
+                next_y += 32.0;
+            }
+        }
+
+        let subtitle = if is_unsupported {
+            "Supported formats: MP3 · WAV · FLAC · OGG · M4A · AAC · .beatcheck"
+        } else if is_project_hover {
+            "Restores saved markers, grid tuning & timeline export settings"
+        } else {
+            "MP3 · WAV · FLAC · OGG · M4A · AAC · .beatcheck"
+        };
+        let sub_col = Color32::from_rgba_unmultiplied(
+            brand::MUTED.r(),
+            brand::MUTED.g(),
+            brand::MUTED.b(),
+            (235.0 * alpha) as u8,
+        );
+        painter.text(
+            Pos2::new(center.x, next_y),
+            Align2::CENTER_CENTER,
+            subtitle,
+            brand::font_mono_bold(11.5),
+            sub_col,
+        );
+    }
 }
 
 impl eframe::App for BeatCheckApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_worker();
-        self.handle_keyboard_shortcuts(ctx);
+        self.poll_pending_dialog(ctx);
+        self.handle_keyboard_shortcuts(ctx, frame);
 
-        let dropped: Option<PathBuf> = ctx.input(|i| {
-            i.raw
+        // Combine native macOS safe drop events with standard egui/winit events (Windows/Linux)
+        let mac_drop = crate::macos_drop::poll_events();
+        let (raw_hover_non_empty, mut hovered_paths, mut dropped_paths) = ctx.input(|i| {
+            let hover_any = !i.raw.hovered_files.is_empty();
+            let h_paths: Vec<PathBuf> = i
+                .raw
+                .hovered_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect();
+            let d_paths: Vec<PathBuf> = i
+                .raw
                 .dropped_files
                 .iter()
-                .find_map(|f| f.path.clone())
+                .filter_map(|f| f.path.clone())
+                .collect();
+            (hover_any, h_paths, d_paths)
         });
-        if let Some(path) = dropped {
-            self.start_loading_file(path);
+        let is_hovering_files = !mac_drop.hovered_files.is_empty() || raw_hover_non_empty;
+        for p in mac_drop.hovered_files {
+            if !hovered_paths.contains(&p) {
+                hovered_paths.push(p);
+            }
+        }
+        for p in mac_drop.dropped_files {
+            if !dropped_paths.contains(&p) {
+                dropped_paths.push(p);
+            }
+        }
+        if is_hovering_files {
+            self.last_hovered_files = hovered_paths;
+        }
+        if let Some(path) = crate::macos_drop::pick_dropped_audio_file(&dropped_paths) {
+            if crate::macos_drop::is_supported_drop_path(&path) {
+                self.start_opening_path(path);
+            } else {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("File");
+                self.status_message = Some((
+                    format!(
+                        "Unsupported file \"{name}\" — drop an MP3, WAV, FLAC, OGG, M4A, AAC, or .beatcheck file"
+                    ),
+                    true,
+                ));
+            }
         }
 
         let is_playing = self.player.is_playing();
@@ -899,6 +1603,13 @@ impl eframe::App for BeatCheckApp {
         #[cfg(not(target_os = "windows"))]
         let win_max_left_pad: i8 = 0;
 
+        let project_name: Option<String> = self
+            .current_project_path
+            .as_deref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_string());
+
         // 1. Clean Top Brand HUD (overlap-free!)
         egui::TopBottomPanel::top("top_hud_panel")
             .frame(
@@ -923,6 +1634,9 @@ impl eframe::App for BeatCheckApp {
                     self.drawer_open,
                     self.shortcuts_page_open,
                     resolved_count,
+                    project_name.as_deref(),
+                    self.project_dirty,
+                    self.audio_missing,
                     &mut hud_actions,
                 );
             });
@@ -979,6 +1693,9 @@ impl eframe::App for BeatCheckApp {
                             &self.wf_state.selected_mark_ids,
                             resolved_count,
                             can_reset,
+                            project_name.as_deref(),
+                            self.project_dirty,
+                            self.audio_missing,
                             &self.player,
                             &self.audio_devices,
                             &mut self.export,
@@ -1080,6 +1797,9 @@ impl eframe::App for BeatCheckApp {
 
         // Sync audio clicks when beat-type filters, frame rate, or cut offset change
         if hud_actions.mark_filter_changed || self.export != export_before {
+            if self.track.is_some() {
+                self.project_dirty = true;
+            }
             self.validate_selected_mark();
             self.sync_audio_clicks();
         }
@@ -1119,10 +1839,21 @@ impl eframe::App for BeatCheckApp {
 
         // Apply deferred actions cleanly
         if hud_actions.open_file_dialog || launch_actions.open_file_dialog {
-            self.open_file_dialog();
+            self.open_file_dialog(frame, ctx);
+        }
+        if export_actions.open_project {
+            self.open_project_dialog(frame, ctx);
+        }
+        if hud_actions.save_project_as || export_actions.save_project_as {
+            self.open_save_project_dialog(frame, ctx);
+        } else if hud_actions.save_project || export_actions.save_project {
+            self.save_project_quick(frame, ctx);
+        }
+        if hud_actions.relink_audio || export_actions.relink_audio {
+            self.open_relink_audio_dialog(frame, ctx);
         }
         if let Some(recent) = launch_actions.open_recent_path {
-            self.start_loading_file(recent);
+            self.start_opening_path(recent);
         }
         if hud_actions.toggle_drawer {
             self.drawer_open = !self.drawer_open;
@@ -1260,8 +1991,10 @@ impl eframe::App for BeatCheckApp {
             }
             if wf_actions.marks_mutated {
                 need_audio_sync = true;
+                self.project_dirty = true;
             }
             if wf_actions.in_out_changed {
+                self.project_dirty = true;
                 self.player
                     .set_loop_range(track.in_point_sec, track.out_point_sec);
             }
@@ -1281,7 +2014,7 @@ impl eframe::App for BeatCheckApp {
                 .as_ref()
                 .ok_or_else(|| "No track".to_string())
                 .and_then(|t| export_resolve_marker_edl(t, &self.export).map_err(|e| e.to_string()));
-            self.run_export("edl", "Markers", res);
+            self.run_export(frame, ctx, "edl", "Markers", res);
         }
         if export_actions.export_fcpxml {
             let res = self
@@ -1289,7 +2022,7 @@ impl eframe::App for BeatCheckApp {
                 .as_ref()
                 .ok_or_else(|| "No track".to_string())
                 .and_then(|t| export_fcpxml(t, &self.export).map_err(|e| e.to_string()));
-            self.run_export("fcpxml", "Timeline", res);
+            self.run_export(frame, ctx, "fcpxml", "Timeline", res);
         }
         if export_actions.export_cut_list_edl {
             let res = self
@@ -1297,7 +2030,7 @@ impl eframe::App for BeatCheckApp {
                 .as_ref()
                 .ok_or_else(|| "No track".to_string())
                 .and_then(|t| export_cut_list_edl(t, &self.export).map_err(|e| e.to_string()));
-            self.run_export("edl", "CutList", res);
+            self.run_export(frame, ctx, "edl", "CutList", res);
         }
         if export_actions.export_csv {
             let res = self
@@ -1305,7 +2038,7 @@ impl eframe::App for BeatCheckApp {
                 .as_ref()
                 .ok_or_else(|| "No track".to_string())
                 .and_then(|t| export_csv(t, &self.export).map_err(|e| e.to_string()));
-            self.run_export("csv", "Beats", res);
+            self.run_export(frame, ctx, "csv", "Beats", res);
         }
         if export_actions.export_json {
             let res = self
@@ -1313,7 +2046,7 @@ impl eframe::App for BeatCheckApp {
                 .as_ref()
                 .ok_or_else(|| "No track".to_string())
                 .and_then(|t| export_json(t, &self.export).map_err(|e| e.to_string()));
-            self.run_export("json", "Beats", res);
+            self.run_export(frame, ctx, "json", "Beats", res);
         }
         if export_actions.open_preview {
             if let Some(track) = &self.track {
@@ -1366,6 +2099,9 @@ impl eframe::App for BeatCheckApp {
                 });
             self.preview_open = open;
         }
+
+        // Full-window drag-and-drop overlay (dotted border around app + centered file icon)
+        Self::draw_file_drag_overlay(ctx, is_hovering_files, &self.last_hovered_files);
 
         // Automatically persist any preference changes (Click, Outline/Solid/RGB, Tape/Page,
         // Beat Filters, FPS, Volumes, Loop, Speed, Inspector state, Shortcuts, Recent files)

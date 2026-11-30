@@ -56,13 +56,15 @@ pub enum ShortcutAction {
     SelectAllMarks,
     DeselectMark,
     OpenFile,
+    SaveProject,
+    SaveProjectAs,
     Undo,
     Redo,
     ToggleInspector,
 }
 
 impl ShortcutAction {
-    pub const ALL: [ShortcutAction; 22] = [
+    pub const ALL: [ShortcutAction; 24] = [
         ShortcutAction::PlayPause,
         ShortcutAction::StepFrameBack,
         ShortcutAction::StepFrameForward,
@@ -82,6 +84,8 @@ impl ShortcutAction {
         ShortcutAction::SelectAllMarks,
         ShortcutAction::DeselectMark,
         ShortcutAction::OpenFile,
+        ShortcutAction::SaveProject,
+        ShortcutAction::SaveProjectAs,
         ShortcutAction::Undo,
         ShortcutAction::Redo,
         ShortcutAction::ToggleInspector,
@@ -111,6 +115,8 @@ impl ShortcutAction {
             | ShortcutAction::DeselectMark => ShortcutCategory::Editing,
 
             ShortcutAction::OpenFile
+            | ShortcutAction::SaveProject
+            | ShortcutAction::SaveProjectAs
             | ShortcutAction::Undo
             | ShortcutAction::Redo
             | ShortcutAction::ToggleInspector => ShortcutCategory::Workspace,
@@ -137,7 +143,9 @@ impl ShortcutAction {
             ShortcutAction::DeleteSelectedMark => "Delete Selected Marker(s)",
             ShortcutAction::SelectAllMarks => "Select All Visible Markers",
             ShortcutAction::DeselectMark => "Deselect Marker(s)",
-            ShortcutAction::OpenFile => "Open Audio File",
+            ShortcutAction::OpenFile => "Open Audio / Project",
+            ShortcutAction::SaveProject => "Save Project (.beatcheck)",
+            ShortcutAction::SaveProjectAs => "Save Project As...",
             ShortcutAction::Undo => "Undo",
             ShortcutAction::Redo => "Redo",
             ShortcutAction::ToggleInspector => "Show / Hide Timeline Inspector",
@@ -164,7 +172,9 @@ impl ShortcutAction {
             ShortcutAction::DeleteSelectedMark => "Remove all currently selected markers",
             ShortcutAction::SelectAllMarks => "Select every currently visible marker on the timeline",
             ShortcutAction::DeselectMark => "Clear marker selection",
-            ShortcutAction::OpenFile => "Browse for an audio track to analyze",
+            ShortcutAction::OpenFile => "Browse for an audio track or saved .beatcheck project",
+            ShortcutAction::SaveProject => "Save current markers, grid, and export settings to a .beatcheck project",
+            ShortcutAction::SaveProjectAs => "Save current project to a new .beatcheck file",
             ShortcutAction::Undo => "Undo the last beat or grid edit",
             ShortcutAction::Redo => "Redo a previously undone edit",
             ShortcutAction::ToggleInspector => "Open or close the right-hand Timeline Inspector",
@@ -220,6 +230,8 @@ impl ShortcutAction {
             ShortcutAction::SelectAllMarks => ActionBinding::single(KeyChord::cmd(Key::A)),
             ShortcutAction::DeselectMark => ActionBinding::single(KeyChord::plain(Key::Escape)),
             ShortcutAction::OpenFile => ActionBinding::single(KeyChord::cmd(Key::O)),
+            ShortcutAction::SaveProject => ActionBinding::single(KeyChord::cmd(Key::S)),
+            ShortcutAction::SaveProjectAs => ActionBinding::single(KeyChord::cmd_shift(Key::S)),
             ShortcutAction::Undo => ActionBinding::single(KeyChord::cmd(Key::Z)),
             ShortcutAction::Redo => {
                 #[cfg(target_os = "macos")]

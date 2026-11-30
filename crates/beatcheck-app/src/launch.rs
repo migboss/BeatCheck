@@ -85,26 +85,28 @@ pub fn draw_split_welcome_screen(
                                             ui.vertical_centered(|ui| {
                                                 ui.label(
                                                     RichText::new(
-                                                        "Drop an audio track anywhere in this window",
+                                                        "Drop an audio track or .beatcheck project here",
                                                     )
                                                     .font(brand::font_ui_semibold(13.0))
                                                     .color(brand::TEXT),
                                                 );
                                                 ui.add_space(4.0);
                                                 ui.label(
-                                                    RichText::new("MP3 · WAV · FLAC · OGG · M4A · AAC")
-                                                        .font(brand::font_mono_bold(11.0))
-                                                        .color(brand::MUTED),
+                                                    RichText::new(
+                                                        "MP3 · WAV · FLAC · OGG · M4A · AAC · .beatcheck",
+                                                    )
+                                                    .font(brand::font_mono_bold(10.5))
+                                                    .color(brand::MUTED),
                                                 );
                                                 ui.add_space(14.0);
                                                 if brand::primary_cta_button(
                                                     ui,
                                                     Some(StrokeIcon::Folder),
                                                     &format!(
-                                                        "Import Audio Track  ({})",
+                                                        "Open Track or Project  ({})",
                                                         shortcuts.short_label(ShortcutAction::OpenFile)
                                                     ),
-                                                    Vec2::new(236.0, 38.0),
+                                                    Vec2::new(246.0, 38.0),
                                                 )
                                                 .clicked()
                                                 {
@@ -186,13 +188,21 @@ pub fn draw_split_welcome_screen(
                                         .collect();
 
                                     if !existing_recents.is_empty() {
+                                        let has_projects = existing_recents
+                                            .iter()
+                                            .any(|p| crate::project::is_project_path(p));
                                         ui.label(
-                                            RichText::new("RECENT TRACKS")
-                                                .font(brand::font_mono_bold(10.5))
-                                                .color(brand::HIGHLIGHT),
+                                            RichText::new(if has_projects {
+                                                "RECENT PROJECTS & TRACKS"
+                                            } else {
+                                                "RECENT TRACKS"
+                                            })
+                                            .font(brand::font_mono_bold(10.5))
+                                            .color(brand::HIGHLIGHT),
                                         );
                                         ui.add_space(8.0);
                                         for path in existing_recents {
+                                            let is_proj = crate::project::is_project_path(&path);
                                             let raw_name = path
                                                 .file_name()
                                                 .and_then(|s| s.to_str())
@@ -200,7 +210,11 @@ pub fn draw_split_welcome_screen(
                                             let display_name = truncate_filename(raw_name, 30);
                                             if brand::stroke_button(
                                                 ui,
-                                                Some(StrokeIcon::Waveform),
+                                                Some(if is_proj {
+                                                    StrokeIcon::Save
+                                                } else {
+                                                    StrokeIcon::Waveform
+                                                }),
                                                 &display_name,
                                                 false,
                                                 30.0,

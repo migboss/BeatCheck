@@ -15,6 +15,9 @@ use std::collections::HashSet;
 #[derive(Debug, Default)]
 pub struct HudActions {
     pub open_file_dialog: bool,
+    pub save_project: bool,
+    pub save_project_as: bool,
+    pub relink_audio: bool,
     pub bpm_multiplier: Option<f64>,
     pub shift_downbeat: Option<i32>,
     pub set_time_sig: Option<TimeSignature>,
@@ -54,6 +57,9 @@ pub fn draw_top_hud(
     drawer_open: bool,
     shortcuts_page_open: bool,
     resolved_count: usize,
+    project_name: Option<&str>,
+    project_dirty: bool,
+    audio_missing: bool,
     actions: &mut HudActions,
 ) {
     ui.horizontal_wrapped(|ui| {
@@ -66,12 +72,45 @@ pub fn draw_top_hud(
         ui.add_space(2.0);
         if brand::stroke_button(ui, Some(StrokeIcon::Folder), "Open", false, 28.0)
             .on_hover_text(format!(
-                "Import MP3, WAV, FLAC, OGG, or M4A ({}) — or drag & drop anywhere",
+                "Open an audio track (MP3, WAV, FLAC, OGG, M4A) or saved .beatcheck project ({}) — or drag & drop anywhere",
                 shortcuts.label(ShortcutAction::OpenFile)
             ))
             .clicked()
         {
             actions.open_file_dialog = true;
+        }
+
+        if track.is_some() {
+            let save_label = if project_dirty { "Save*" } else { "Save" };
+            let save_tooltip = match project_name {
+                Some(name) => format!(
+                    "Save project \"{name}\" ({})\nShift+Click or Right-click to Save As ({})",
+                    shortcuts.label(ShortcutAction::SaveProject),
+                    shortcuts.label(ShortcutAction::SaveProjectAs),
+                ),
+                None => format!(
+                    "Save markers & settings as a .beatcheck project ({})\nShift+Click or Right-click to Save As ({})",
+                    shortcuts.label(ShortcutAction::SaveProject),
+                    shortcuts.label(ShortcutAction::SaveProjectAs),
+                ),
+            };
+            let save_resp =
+                brand::stroke_button(ui, Some(StrokeIcon::Save), save_label, project_dirty, 28.0)
+                    .on_hover_text(save_tooltip);
+            let shift = ui.input(|i| i.modifiers.shift);
+            if (save_resp.clicked() && shift) || save_resp.secondary_clicked() {
+                actions.save_project_as = true;
+            } else if save_resp.clicked() {
+                actions.save_project = true;
+            }
+
+            if audio_missing
+                && brand::stroke_button(ui, Some(StrokeIcon::Folder), "Relink Audio", true, 28.0)
+                    .on_hover_text("Locate the audio file for playback while keeping all saved markers")
+                    .clicked()
+            {
+                actions.relink_audio = true;
+            }
         }
 
         let Some(track) = track else {

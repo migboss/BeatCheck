@@ -23,6 +23,10 @@ pub struct ExportPanelActions {
     pub export_csv: bool,
     pub export_json: bool,
     pub open_preview: bool,
+    pub save_project: bool,
+    pub save_project_as: bool,
+    pub open_project: bool,
+    pub relink_audio: bool,
     pub save_portable_config: bool,
     pub close_drawer: bool,
     pub open_shortcuts_page: bool,
@@ -44,6 +48,9 @@ pub fn draw_slide_over_drawer(
     selected_mark_ids: &HashSet<u64>,
     resolved_count: usize,
     can_reset: bool,
+    project_name: Option<&str>,
+    project_dirty: bool,
+    audio_missing: bool,
     player: &AudioPlayer,
     audio_devices: &[String],
     settings: &mut ExportSettings,
@@ -127,7 +134,11 @@ pub fn draw_slide_over_drawer(
                     panel_w,
                     track.as_deref(),
                     resolved_count,
+                    project_name,
+                    project_dirty,
+                    audio_missing,
                     settings,
+                    shortcuts,
                     export_actions,
                 ),
                 DrawerTab::TuneGrid => draw_tune_grid_tab(
@@ -156,12 +167,17 @@ pub fn draw_slide_over_drawer(
         });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_export_tab(
     ui: &mut Ui,
     panel_w: f32,
     track: Option<&TrackAnalysis>,
     resolved_count: usize,
+    project_name: Option<&str>,
+    project_dirty: bool,
+    audio_missing: bool,
     settings: &mut ExportSettings,
+    shortcuts: &KeyBindings,
     actions: &mut ExportPanelActions,
 ) {
     // 1. Timeline Sync (FPS & Start Timecode right at the top — set before editing 1-frame markers!)
@@ -409,11 +425,132 @@ fn draw_export_tab(
     if track.is_none() {
         ui.add_space(10.0);
         ui.label(
-            RichText::new("Set your timeline FPS & Start Timecode above, then drop an audio track to analyze.")
+            RichText::new("Set your timeline FPS & Start Timecode above, then drop an audio track or .beatcheck project.")
                 .size(11.5)
                 .color(brand::MUTED),
         );
     }
+
+    ui.add_space(14.0);
+
+    // 5. BeatCheck Project (.beatcheck) — save markers + settings to resume editing & re-export later
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("PROJECT (.beatcheck)")
+                .font(brand::font_mono_bold(10.5))
+                .color(brand::HIGHLIGHT),
+        );
+        if track.is_some() {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let status_lbl = match (project_name, project_dirty) {
+                    (Some(_), true) => "Unsaved edits",
+                    (Some(_), false) => "Saved",
+                    (None, _) => "Not saved yet",
+                };
+                let status_col = match (project_name, project_dirty) {
+                    (Some(_), false) => brand::SUCCESS,
+                    _ => brand::MUTED,
+                };
+                ui.label(
+                    RichText::new(status_lbl)
+                        .font(brand::font_mono_bold(10.0))
+                        .color(status_col),
+                );
+            });
+        }
+    });
+    ui.add_space(4.0);
+
+    Frame::new()
+        .fill(brand::SURFACE)
+        .stroke(Stroke::new(1.0, brand::BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width((panel_w - 22.0).max(180.0));
+            if let Some(name) = project_name {
+                ui.label(
+                    RichText::new(name)
+                        .font(brand::font_mono_bold(11.0))
+                        .color(brand::LAVENDER),
+                );
+                ui.add_space(6.0);
+            } else {
+                ui.label(
+                    RichText::new("Save all markers, grid tuning & export settings so you can reopen, edit, and re-export anytime.")
+                        .size(11.0)
+                        .color(brand::MUTED),
+                );
+                ui.add_space(6.0);
+            }
+
+            if track.is_some() {
+                ui.columns(2, |cols| {
+                    let save_txt = if project_dirty { "Save*" } else { "Save Project" };
+                    if cols[0]
+                        .add_sized(
+                            [cols[0].available_width(), 28.0],
+                            egui::Button::new(
+                                RichText::new(save_txt)
+                                    .font(brand::font_ui_semibold(11.5))
+                                    .color(if project_dirty {
+                                        brand::LAVENDER
+                                    } else {
+                                        brand::TEXT
+                                    }),
+                            ),
+                        )
+                        .on_hover_text(format!(
+                            "Save current project ({})",
+                            shortcuts.label(ShortcutAction::SaveProject)
+                        ))
+                        .clicked()
+                    {
+                        actions.save_project = true;
+                    }
+                    if cols[1]
+                        .add_sized(
+                            [cols[1].available_width(), 28.0],
+                            egui::Button::new(RichText::new("Save As…").size(11.5)),
+                        )
+                        .on_hover_text(format!(
+                            "Save to a new .beatcheck project file ({})",
+                            shortcuts.label(ShortcutAction::SaveProjectAs)
+                        ))
+                        .clicked()
+                    {
+                        actions.save_project_as = true;
+                    }
+                });
+
+                if audio_missing {
+                    ui.add_space(6.0);
+                    if ui
+                        .add_sized(
+                            [ui.available_width(), 28.0],
+                            egui::Button::new(
+                                RichText::new("Audio Missing — Relink Song…")
+                                    .font(brand::font_ui_semibold(11.5))
+                                    .color(brand::ERROR),
+                            ),
+                        )
+                        .on_hover_text("Locate the moved/renamed audio file to restore playback while keeping all markers")
+                        .clicked()
+                    {
+                        actions.relink_audio = true;
+                    }
+                }
+            } else if ui
+                .add_sized(
+                    [ui.available_width(), 28.0],
+                    egui::Button::new(RichText::new("Open Saved Project…").size(12.0)),
+                )
+                .on_hover_text("Open a saved .beatcheck project file")
+                .clicked()
+            {
+                actions.open_project = true;
+            }
+        });
 }
 
 #[allow(clippy::too_many_arguments)]

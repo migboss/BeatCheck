@@ -274,6 +274,7 @@ pub enum StrokeIcon {
     Reset,
     Trash,
     Keyboard,
+    AudioFile,
 }
 
 pub fn paint_stroke_icon(painter: &egui::Painter, rect: Rect, icon: StrokeIcon, color: Color32) {
@@ -508,6 +509,142 @@ pub fn paint_stroke_icon(painter: &egui::Painter, rect: Rect, icon: StrokeIcon, 
             // Spacebar
             painter.line_segment([p(0.30, 0.60), p(0.70, 0.60)], st);
         }
+        StrokeIcon::AudioFile => {
+            let file_st = Stroke::new((s * 0.055).clamp(1.6, 2.8), color);
+            // Document body with folded top-right corner
+            let outline = vec![
+                p(0.20, 0.10),
+                p(0.58, 0.10),
+                p(0.80, 0.32),
+                p(0.80, 0.90),
+                p(0.20, 0.90),
+            ];
+            painter.add(Shape::closed_line(outline, file_st));
+            // Folded corner crease
+            painter.add(Shape::line(
+                vec![p(0.58, 0.10), p(0.58, 0.32), p(0.80, 0.32)],
+                file_st,
+            ));
+            // Audio waveform bars inside the file
+            let bars: [(f32, f32, f32); 5] = [
+                (0.33, 0.56, 0.68),
+                (0.415, 0.48, 0.74),
+                (0.50, 0.42, 0.78),
+                (0.585, 0.50, 0.72),
+                (0.67, 0.57, 0.67),
+            ];
+            for (nx, y0, y1) in bars {
+                painter.line_segment([p(nx, y0), p(nx, y1)], file_st);
+            }
+        }
+    }
+}
+
+/// Paints a crisp dashed/dotted rounded rectangle perimeter around `rect`.
+pub fn paint_dashed_rounded_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    corner_radius: f32,
+    dash_len: f32,
+    gap_len: f32,
+    stroke: Stroke,
+) {
+    let r = corner_radius
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
+    let mut poly: Vec<Pos2> = Vec::with_capacity(64);
+    let arc_steps: usize = 8;
+
+    let push_arc = |pts: &mut Vec<Pos2>, center: Pos2, start_angle: f32, end_angle: f32| {
+        for i in 0..=arc_steps {
+            let t = i as f32 / arc_steps as f32;
+            let a = start_angle + (end_angle - start_angle) * t;
+            pts.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
+        }
+    };
+
+    // Clockwise around the rounded rectangle
+    push_arc(
+        &mut poly,
+        Pos2::new(rect.right() - r, rect.top() + r),
+        -std::f32::consts::FRAC_PI_2,
+        0.0,
+    );
+    push_arc(
+        &mut poly,
+        Pos2::new(rect.right() - r, rect.bottom() - r),
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+    );
+    push_arc(
+        &mut poly,
+        Pos2::new(rect.left() + r, rect.bottom() - r),
+        std::f32::consts::FRAC_PI_2,
+        std::f32::consts::PI,
+    );
+    push_arc(
+        &mut poly,
+        Pos2::new(rect.left() + r, rect.top() + r),
+        std::f32::consts::PI,
+        std::f32::consts::PI + std::f32::consts::FRAC_PI_2,
+    );
+    if let Some(&first) = poly.first() {
+        poly.push(first);
+    }
+
+    let dash = dash_len.max(2.0);
+    let gap = gap_len.max(2.0);
+    let period = dash + gap;
+    let mut dist_in_period = 0.0f32;
+    let mut current_dash: Vec<Pos2> = Vec::new();
+
+    for seg in poly.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let seg_len = a.distance(b);
+        if seg_len < 1e-4 {
+            continue;
+        }
+        let dir = (b - a) / seg_len;
+        let mut cursor = 0.0f32;
+
+        while cursor < seg_len {
+            let in_dash = dist_in_period < dash;
+            let remaining_in_phase = if in_dash {
+                dash - dist_in_period
+            } else {
+                period - dist_in_period
+            };
+            let step = remaining_in_phase.min(seg_len - cursor);
+            let p0 = a + dir * cursor;
+            let p1 = a + dir * (cursor + step);
+
+            if in_dash {
+                if current_dash.is_empty() {
+                    current_dash.push(p0);
+                }
+                current_dash.push(p1);
+            }
+
+            cursor += step;
+            dist_in_period += step;
+
+            if in_dash && dist_in_period >= dash - 1e-4 {
+                if current_dash.len() >= 2 {
+                    painter.add(Shape::line(std::mem::take(&mut current_dash), stroke));
+                } else {
+                    current_dash.clear();
+                }
+            }
+            if dist_in_period >= period - 1e-4 {
+                dist_in_period = 0.0;
+            }
+        }
+    }
+
+    if current_dash.len() >= 2 {
+        painter.add(Shape::line(current_dash, stroke));
     }
 }
 

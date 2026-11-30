@@ -360,7 +360,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "beatcheck-app"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "beatcheck-audio",
@@ -368,15 +368,17 @@ dependencies = [
  "beatcheck-edl",
  "eframe",
  "egui",
+ "raw-window-handle",
  "rfd",
  "serde",
+ "serde_json",
  "toml 0.8.23",
  "winresource",
 ]
 
 [[package]]
 name = "beatcheck-audio"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "beatcheck-core",
@@ -385,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "beatcheck-core"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "rustfft",
@@ -397,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "beatcheck-edl"
-version = "1.1.1"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "beatcheck-core",

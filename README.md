@@ -54,12 +54,12 @@ Because BeatCheck is a free, open-source indie app without a paid Apple/Microsof
   <img src="assets/docs/how-it-works.png" alt="3-step BeatCheck workflow: 1. Drop Your Song, 2. Listen & Check Beats, 3. Import Into Your Video Editor" width="100%" />
 </p>
 
-1. **Drop your song into BeatCheck** — Drag & drop any **MP3, WAV, FLAC, OGG, or M4A** file onto the window (or click **Open**). BeatCheck's built-in AI automatically finds the BPM, bars, beats, and big energy drops in a few seconds.
+1. **Drop your song or saved project into BeatCheck** — Drag & drop any **MP3, WAV, FLAC, OGG, M4A, AAC**, or saved **`.beatcheck`** project file onto the window (or click **Open**). BeatCheck's built-in AI automatically finds the BPM, bars, beats, and big energy drops in a few seconds — and saved `.beatcheck` projects reopen instantly with all your edits intact.
 2. **Listen & fine-tune visually** — Press **`Space`** to play the song with a synchronized metronome click. Watch the color-coded beat lines light up as they pass the playhead:
    - Click any beat color pill at the top to **hide/show** it, or **Right-click** a pill to **solo** just that beat type (for example, only Beat 1s or only Claps).
    - Drag any marker left or right to snap it cleanly to the exact video frame.
    - Hit **`M`** while playing (or **`1`**, **`2`**, **`3`**, **`4`** for specific beat colors) to drop a custom marker right at the playhead — or **Right-click** any point in the waveform after a breakdown/silence and pick **`Re-Lock Grid From Here`**.
-3. **Export straight into your editor** — Match your timeline **Frame Rate** (e.g. `23.976`, `24`, `25`, `29.97`, `30`, `60 fps`) and **Start Timecode** (`01:00:00:00`) in the right-hand **Timeline Inspector**, then export `.edl`, `.fcpxml`, `.csv`, or `.json` in 1 click.
+3. **Save your project & export straight into your editor** — Press **`Ctrl+S` / `Cmd+S`** anytime to save a portable **`.beatcheck`** project file (keeping all edited markers, BPM/grid adjustments, In/Out points, and timeline export settings so you can come back later, tweak edits, and re-export). Match your timeline **Frame Rate** (e.g. `23.976`, `24`, `25`, `29.97`, `30`, `60 fps`) and **Start Timecode** (`01:00:00:00`) in the right-hand **Timeline Inspector**, then export `.edl`, `.fcpxml`, `.csv`, or `.json` in 1 click.
 
 ---
 
@@ -95,6 +95,7 @@ Every beat type is color-coded right on the waveform — and you can customize a
 ## Highlights for Editors
 
 - **100% Offline & Private** — Powered by an embedded neural beat tracker (**Beat This! `small0`**) + DSP energy-drop detector. Your unreleased client tracks never leave your computer.
+- **Save & Reopen `.beatcheck` Projects** — Save all edited markers, BPM/grid tuning, In/Out points, and timeline export settings to a portable `.beatcheck` file (`Ctrl/Cmd+S`). Reopen in a fraction of a second without re-analyzing — and if the song file was moved, click **Relink Audio** while keeping 100% of your markers intact.
 - **3 Crisp Waveform Views** — Switch anytime between **Outline** (ultra-clean precision contour), **HD Solid** (peak + RMS body), and **RGB Bands** (DJ-style red bass / green mids / blue highs).
 - **Exact Video Frame Snapping** — Supports `23.976`, `24`, `25`, `29.97 DF/NDF`, `30`, `50`, `59.94 DF/NDF`, and `60 fps`, with optional cut anticipation offset (place markers 1–2 frames early for punchier cuts).
 - **Instant Audio Controls** — Built-in metronome click with separate Music & Click volume sliders, variable playback speed (`0.5×`–`1.25×`), In/Out loop brackets, and an Audio Output Device switcher + Test Beep in **Settings**.
@@ -127,7 +128,9 @@ All keyboard shortcuts below can be customized anytime on the **Keyboard Shortcu
 | `T` | Tap Tempo (tap 3+ times to lock BPM manually) |
 | `E` | Show / Hide Timeline Inspector panel |
 | `Esc` | Deselect current marker(s) |
-| `Ctrl+O` / `Cmd+O` | Open audio file |
+| `Ctrl+O` / `Cmd+O` | Open audio file or `.beatcheck` project |
+| `Ctrl+S` / `Cmd+S` | Save current `.beatcheck` project |
+| `Ctrl+Shift+S` / `Cmd+Shift+S` | Save `.beatcheck` project as a new file |
 | `Ctrl+Z` / `Ctrl+Y` *(or `Cmd+Z` / `Cmd+Shift+Z`)* | Undo / Redo |
 | `Mouse Wheel` | Zoom waveform *(`Shift+Wheel` or Middle-Drag to pan)* |
 
