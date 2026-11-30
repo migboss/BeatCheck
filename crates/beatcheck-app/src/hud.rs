@@ -72,7 +72,7 @@ pub fn draw_top_hud(
         ui.add_space(2.0);
         if brand::stroke_button(ui, Some(StrokeIcon::Folder), "Open", false, 28.0)
             .on_hover_text(format!(
-                "Open an audio track (MP3, WAV, FLAC, OGG, M4A) or saved .beatcheck project ({}) — or drag & drop anywhere",
+                "Open an audio track (MP3, WAV, FLAC, OGG, M4A, AAC) or saved .beatcheck project ({}) — or drag & drop anywhere",
                 shortcuts.label(ShortcutAction::OpenFile)
             ))
             .clicked()
@@ -922,6 +922,7 @@ pub fn draw_transport_bar(
     player: &AudioPlayer,
     shortcuts: &KeyBindings,
     has_track: bool,
+    audio_missing: bool,
     status_message: Option<&(String, bool)>,
     actions: &mut HudActions,
 ) {
@@ -948,21 +949,25 @@ pub fn draw_transport_bar(
                 actions.jump_downbeat = Some(-1);
             }
 
-            let playing = player.is_playing();
-            if brand::primary_cta_button(
-                ui,
-                Some(if playing { StrokeIcon::Pause } else { StrokeIcon::Play }),
-                if playing { "Pause" } else { "Play" },
-                Vec2::new(88.0, 32.0),
-            )
-            .on_hover_text(format!(
-                "Play / Pause ({})",
-                shortcuts.label(ShortcutAction::PlayPause)
-            ))
-            .clicked()
-            {
-                player.toggle_play();
-            }
+            let playing = player.is_playing() && !audio_missing;
+            ui.add_enabled_ui(!audio_missing, |ui| {
+                let play_tooltip = if audio_missing {
+                    "Audio file missing — click Relink Audio to enable playback".to_string()
+                } else {
+                    format!("Play / Pause ({})", shortcuts.label(ShortcutAction::PlayPause))
+                };
+                if brand::primary_cta_button(
+                    ui,
+                    Some(if playing { StrokeIcon::Pause } else { StrokeIcon::Play }),
+                    if playing { "Pause" } else { "Play" },
+                    Vec2::new(88.0, 32.0),
+                )
+                .on_hover_text(play_tooltip)
+                .clicked()
+                {
+                    player.toggle_play();
+                }
+            });
 
             if brand::stroke_button(ui, Some(StrokeIcon::NextBar), "Bar", false, 30.0)
                 .on_hover_text(format!(

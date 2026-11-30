@@ -2,7 +2,7 @@ use crate::brand::{self, StrokeIcon};
 use crate::config::{PortableConfig, ScrollMode, WaveformVisualMode};
 use crate::export_panel::{draw_slide_over_drawer, DrawerTab, ExportPanelActions};
 use crate::hud::{draw_top_hud, draw_transport_bar, draw_waveform_toolbar, HudActions};
-use crate::launch::{draw_analyzing_screen, draw_split_welcome_screen, LaunchActions};
+use crate::launch::{draw_analyzing_screen, draw_split_welcome_screen, LaunchActions, LoadingKind};
 use crate::shortcuts::{
     draw_shortcuts_page, KeyBindings, ShortcutAction, ShortcutsPageActions, ShortcutsPageState,
 };
@@ -58,14 +58,17 @@ enum WorkerMessage {
         project_path: PathBuf,
         project: Box<crate::project::BeatCheckProject>,
         resolved_audio: Option<PathBuf>,
-        audio_pcm: Option<(Arc<Vec<f32>>, u32, f64)>,
+        audio_pcm: Option<(Arc<Vec<f32>>, u32, u16, f64)>,
+        rebuilt_waveform: Option<(Vec<beatcheck_core::model::WaveformBin>, f32)>,
         audio_error: Option<String>,
     },
     AudioRelinked {
         audio_path: PathBuf,
         stereo_pcm: Arc<Vec<f32>>,
         sample_rate: u32,
+        channels: u16,
         duration_sec: f64,
+        rebuilt_waveform: (Vec<beatcheck_core::model::WaveformBin>, f32),
     },
     Error(String),
 }
@@ -91,6 +94,7 @@ pub struct BeatCheckApp {
 
     // Background decoding + neural/DSP analysis
     worker_rx: Option<Receiver<WorkerMessage>>,
+    loading_kind: LoadingKind,
     loading_filename: String,
     loading_progress: f32,
     loading_stage: String,
@@ -168,6 +172,7 @@ impl BeatCheckApp {
             drawer_open: cfg.drawer_open,
             drawer_tab: DrawerTab::Export,
             worker_rx: None,
+            loading_kind: LoadingKind::AnalyzeTrack,
             loading_filename: String::new(),
             loading_progress: 0.0,
             loading_stage: String::new(),
@@ -328,6 +333,7 @@ impl BeatCheckApp {
         self.shortcuts_page_open = false;
         self.shortcuts_ui.capturing = None;
         self.player.set_playing(false);
+        self.loading_kind = LoadingKind::OpenProject;
         self.loading_filename = project_path
             .file_name()
             .and_then(|s| s.to_str())
@@ -352,32 +358,47 @@ impl BeatCheckApp {
             };
 
             let _ = tx.send(WorkerMessage::Progress(
-                0.45,
-                "Decoding project audio stream...".into(),
+                0.40,
+                "Decoding linked audio stream...".into(),
             ));
 
             let resolved_audio = project.resolve_audio_path(&project_path);
-            let (audio_pcm, audio_error) = match &resolved_audio {
+            let (audio_pcm, rebuilt_waveform, audio_error) = match &resolved_audio {
                 Some(audio_path) => match decode_audio_file(audio_path) {
-                    Ok(decoded) => (
-                        Some((
-                            Arc::new(decoded.stereo_pcm),
+                    Ok(decoded) => {
+                        let _ = tx.send(WorkerMessage::Progress(
+                            0.78,
+                            "Rebuilding high-resolution waveform...".into(),
+                        ));
+                        let bps = 400.0f32;
+                        let wf = beatcheck_core::dsp::compute_waveform_bins(
+                            &decoded.mono_pcm,
                             decoded.sample_rate,
-                            decoded.duration_sec,
-                        )),
-                        None,
-                    ),
-                    Err(err) => (None, Some(err.to_string())),
+                            bps,
+                        );
+                        (
+                            Some((
+                                Arc::new(decoded.stereo_pcm),
+                                decoded.sample_rate,
+                                decoded.channels,
+                                decoded.duration_sec,
+                            )),
+                            Some((wf, bps)),
+                            None,
+                        )
+                    }
+                    Err(err) => (None, None, Some(err.to_string())),
                 },
-                None => (None, None),
+                None => (None, None, None),
             };
 
-            let _ = tx.send(WorkerMessage::Progress(0.95, "Restoring markers...".into()));
+            let _ = tx.send(WorkerMessage::Progress(0.98, "Restoring markers...".into()));
             let _ = tx.send(WorkerMessage::ProjectLoaded {
                 project_path,
                 project: Box::new(project),
                 resolved_audio,
                 audio_pcm,
+                rebuilt_waveform,
                 audio_error,
             });
         });
@@ -385,24 +406,37 @@ impl BeatCheckApp {
 
     fn start_relinking_audio(&mut self, audio_path: PathBuf) {
         self.player.set_playing(false);
+        self.loading_kind = LoadingKind::RelinkAudio;
         self.loading_filename = audio_path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("Audio Track")
             .to_string();
         self.loading_progress = 0.25;
-        self.loading_stage = "Relinking audio track...".to_string();
+        self.loading_stage = "Decoding relinked audio track...".to_string();
 
         let (tx, rx) = mpsc::channel();
         self.worker_rx = Some(rx);
 
         std::thread::spawn(move || match decode_audio_file(&audio_path) {
             Ok(decoded) => {
+                let _ = tx.send(WorkerMessage::Progress(
+                    0.75,
+                    "Rebuilding high-resolution waveform...".into(),
+                ));
+                let bps = 400.0f32;
+                let wf = beatcheck_core::dsp::compute_waveform_bins(
+                    &decoded.mono_pcm,
+                    decoded.sample_rate,
+                    bps,
+                );
                 let _ = tx.send(WorkerMessage::AudioRelinked {
                     audio_path,
                     stereo_pcm: Arc::new(decoded.stereo_pcm),
                     sample_rate: decoded.sample_rate,
+                    channels: decoded.channels,
                     duration_sec: decoded.duration_sec,
+                    rebuilt_waveform: (wf, bps),
                 });
             }
             Err(err) => {
@@ -417,6 +451,7 @@ impl BeatCheckApp {
         self.shortcuts_page_open = false;
         self.shortcuts_ui.capturing = None;
         self.player.set_playing(false);
+        self.loading_kind = LoadingKind::AnalyzeTrack;
         self.loading_filename = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -504,33 +539,52 @@ impl BeatCheckApp {
                         project,
                         resolved_audio,
                         audio_pcm,
+                        rebuilt_waveform,
                         audio_error,
                     } => {
                         let crate::project::BeatCheckProject {
                             mut track,
-                            original_track,
+                            mut original_track,
                             export,
                             ..
                         } = *project;
 
+                        if let Some((wf, bps)) = rebuilt_waveform {
+                            track.waveform = wf;
+                            track.waveform_bins_per_sec = bps;
+                        }
+
                         if let Some(audio_path) = &resolved_audio {
-                            track.file_path = audio_path.display().to_string();
+                            let resolved_str = audio_path.display().to_string();
+                            track.file_path = resolved_str.clone();
+                            if let Some(orig) = original_track.as_mut() {
+                                orig.file_path = resolved_str;
+                            }
                         }
 
                         self.export = export;
+                        // Avoid overwriting global `beatcheck.toml` defaults just because a project was opened
+                        self.last_saved_config.export = self.export.clone();
                         let active_clicks = self.visible_marks_for_audio(&track);
 
-                        if let Some((stereo_pcm, sample_rate, duration_sec)) = audio_pcm {
+                        if let Some((stereo_pcm, sample_rate, channels, duration_sec)) = audio_pcm {
+                            track.sample_rate = sample_rate;
+                            track.channels = channels;
+                            if let Some(orig) = original_track.as_mut() {
+                                orig.sample_rate = sample_rate;
+                                orig.channels = channels;
+                                orig.waveform = track.waveform.clone();
+                                orig.waveform_bins_per_sec = track.waveform_bins_per_sec;
+                            }
                             self.player.load_track(
                                 stereo_pcm,
                                 sample_rate,
                                 duration_sec,
                                 &active_clicks,
                             );
-                            self.player
-                                .set_loop_range(track.in_point_sec, track.out_point_sec);
                             self.audio_missing = false;
                         } else {
+                            self.player.set_playing(false);
                             self.player.load_track(
                                 Arc::new(Vec::new()),
                                 track.sample_rate.max(1),
@@ -539,6 +593,8 @@ impl BeatCheckApp {
                             );
                             self.audio_missing = true;
                         }
+                        self.player
+                            .set_loop_range(track.in_point_sec, track.out_point_sec);
 
                         self.wf_state = WaveformState::default();
                         self.history.clear();
@@ -584,11 +640,26 @@ impl BeatCheckApp {
                         audio_path,
                         stereo_pcm,
                         sample_rate,
+                        channels,
                         duration_sec,
+                        rebuilt_waveform: (wf, bps),
                     } => {
+                        let resolved_str = audio_path.display().to_string();
+                        let mut duration_mismatch = false;
                         if let Some(track) = self.track.as_mut() {
-                            track.file_path = audio_path.display().to_string();
+                            duration_mismatch = (duration_sec - track.duration_sec).abs() > 0.25;
+                            track.file_path = resolved_str.clone();
                             track.sample_rate = sample_rate;
+                            track.channels = channels;
+                            track.waveform = wf.clone();
+                            track.waveform_bins_per_sec = bps;
+                        }
+                        if let Some(orig) = self.original_track.as_mut() {
+                            orig.file_path = resolved_str;
+                            orig.sample_rate = sample_rate;
+                            orig.channels = channels;
+                            orig.waveform = wf;
+                            orig.waveform_bins_per_sec = bps;
                         }
                         if let Some(track) = &self.track {
                             let active_clicks = self.visible_marks_for_audio(track);
@@ -607,10 +678,19 @@ impl BeatCheckApp {
                             .file_name()
                             .and_then(|s| s.to_str())
                             .unwrap_or("audio");
-                        self.status_message = Some((
-                            format!("Relinked audio: {name} (press Save to update project)"),
-                            false,
-                        ));
+                        self.status_message = Some(if duration_mismatch {
+                            (
+                                format!(
+                                    "Relinked {name} (duration differs from saved project — check alignment & Save)"
+                                ),
+                                true,
+                            )
+                        } else {
+                            (
+                                format!("Relinked audio: {name} (press Save to update project)"),
+                                false,
+                            )
+                        });
                         finished = true;
                     }
                     WorkerMessage::Error(err) => {
@@ -1027,8 +1107,14 @@ impl BeatCheckApp {
     }
 
     fn reset_to_original_algorithm(&mut self) {
-        if let (Some(orig), Some(track)) = (self.original_track.clone(), self.track.as_mut()) {
+        if let (Some(mut orig), Some(track)) = (self.original_track.clone(), self.track.as_mut()) {
             self.history.push_snapshot(track);
+            // Preserve the currently linked audio path & decoded waveform across Reset
+            orig.file_path = track.file_path.clone();
+            orig.sample_rate = track.sample_rate;
+            orig.channels = track.channels;
+            orig.waveform_bins_per_sec = track.waveform_bins_per_sec;
+            orig.waveform = std::mem::take(&mut track.waveform);
             *track = orig;
             self.wf_state.clear_selection();
             self.player
@@ -1048,6 +1134,7 @@ impl BeatCheckApp {
     fn handle_keyboard_shortcuts(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         if self.shortcuts_page_open
             || self.preview_open
+            || self.pending_dialog.is_some()
             || ctx.wants_keyboard_input()
             || ctx.memory(|m| m.any_popup_open())
         {
@@ -1138,7 +1225,15 @@ impl BeatCheckApp {
             self.add_mark_at_playhead(kind);
         }
         if play_pause {
-            self.player.toggle_play();
+            if self.audio_missing {
+                self.player.set_playing(false);
+                self.status_message = Some((
+                    "Audio file missing — click Relink Audio to enable playback".into(),
+                    true,
+                ));
+            } else {
+                self.player.toggle_play();
+            }
         }
         if toggle_metronome {
             self.player
@@ -1271,7 +1366,17 @@ impl BeatCheckApp {
     fn perform_undo(&mut self) {
         let mut undone = false;
         if let Some(track) = self.track.as_mut() {
+            let cur_path = track.file_path.clone();
+            let cur_sr = track.sample_rate;
+            let cur_ch = track.channels;
+            let cur_bps = track.waveform_bins_per_sec;
+            let cur_wf = track.waveform.clone();
             if self.history.undo(track) {
+                track.file_path = cur_path;
+                track.sample_rate = cur_sr;
+                track.channels = cur_ch;
+                track.waveform_bins_per_sec = cur_bps;
+                track.waveform = cur_wf;
                 self.player
                     .set_loop_range(track.in_point_sec, track.out_point_sec);
                 undone = true;
@@ -1289,7 +1394,17 @@ impl BeatCheckApp {
     fn perform_redo(&mut self) {
         let mut redone = false;
         if let Some(track) = self.track.as_mut() {
+            let cur_path = track.file_path.clone();
+            let cur_sr = track.sample_rate;
+            let cur_ch = track.channels;
+            let cur_bps = track.waveform_bins_per_sec;
+            let cur_wf = track.waveform.clone();
             if self.history.redo(track) {
+                track.file_path = cur_path;
+                track.sample_rate = cur_sr;
+                track.channels = cur_ch;
+                track.waveform_bins_per_sec = cur_bps;
+                track.waveform = cur_wf;
                 self.player
                     .set_loop_range(track.in_point_sec, track.out_point_sec);
                 redone = true;
@@ -1356,9 +1471,7 @@ impl BeatCheckApp {
         ));
 
         let any_known_path = !hovered_files.is_empty();
-        let supported_file = hovered_files
-            .iter()
-            .find(|p| crate::macos_drop::is_supported_drop_path(p));
+        let supported_file = crate::macos_drop::preferred_supported_drop_path(hovered_files);
         let is_project_hover = supported_file
             .is_some_and(|p| crate::project::is_project_path(p));
         let is_unsupported = any_known_path && supported_file.is_none();
@@ -1539,7 +1652,9 @@ impl eframe::App for BeatCheckApp {
                 .collect();
             (hover_any, h_paths, d_paths)
         });
-        let is_hovering_files = !mac_drop.hovered_files.is_empty() || raw_hover_non_empty;
+        let dialog_open = self.pending_dialog.is_some();
+        let is_hovering_files =
+            !dialog_open && (!mac_drop.hovered_files.is_empty() || raw_hover_non_empty);
         for p in mac_drop.hovered_files {
             if !hovered_paths.contains(&p) {
                 hovered_paths.push(p);
@@ -1553,24 +1668,26 @@ impl eframe::App for BeatCheckApp {
         if is_hovering_files {
             self.last_hovered_files = hovered_paths;
         }
-        if let Some(path) = crate::macos_drop::pick_dropped_audio_file(&dropped_paths) {
-            if crate::macos_drop::is_supported_drop_path(&path) {
-                self.start_opening_path(path);
-            } else {
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("File");
-                self.status_message = Some((
-                    format!(
-                        "Unsupported file \"{name}\" — drop an MP3, WAV, FLAC, OGG, M4A, AAC, or .beatcheck file"
-                    ),
-                    true,
-                ));
+        if !dialog_open {
+            if let Some(path) = crate::macos_drop::pick_dropped_audio_file(&dropped_paths) {
+                if crate::macos_drop::is_supported_drop_path(&path) {
+                    self.start_opening_path(path);
+                } else {
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("File");
+                    self.status_message = Some((
+                        format!(
+                            "Unsupported file \"{name}\" — drop an MP3, WAV, FLAC, OGG, M4A, AAC, or .beatcheck file"
+                        ),
+                        true,
+                    ));
+                }
             }
         }
 
-        let is_playing = self.player.is_playing();
+        let is_playing = self.player.is_playing() && !self.audio_missing;
         if is_playing || self.worker_rx.is_some() || self.player.output_peak() > 0.01 {
             ctx.request_repaint();
         }
@@ -1661,6 +1778,7 @@ impl eframe::App for BeatCheckApp {
                         &self.player,
                         &self.shortcuts,
                         self.track.is_some(),
+                        self.audio_missing,
                         self.status_message.as_ref(),
                         &mut hud_actions,
                     );
@@ -1735,6 +1853,7 @@ impl eframe::App for BeatCheckApp {
                 if self.worker_rx.is_some() {
                     draw_analyzing_screen(
                         ui,
+                        self.loading_kind,
                         &self.loading_filename,
                         self.loading_progress,
                         &self.loading_stage,

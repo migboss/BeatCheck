@@ -16,10 +16,12 @@ toml.workspace = true
 eframe.workspace = true
 egui.workspace = true
 rfd.workspace = true
-raw-window-handle = "0.6"
 beatcheck-core = { path = "../beatcheck-core" }
 beatcheck-edl = { path = "../beatcheck-edl" }
 beatcheck-audio = { path = "../beatcheck-audio" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

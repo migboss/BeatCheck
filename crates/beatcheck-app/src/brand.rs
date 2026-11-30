@@ -549,6 +549,9 @@ pub fn paint_dashed_rounded_rect(
     gap_len: f32,
     stroke: Stroke,
 ) {
+    if !rect.is_positive() {
+        return;
+    }
     let r = corner_radius
         .min(rect.width() * 0.5)
         .min(rect.height() * 0.5)
@@ -617,6 +620,9 @@ pub fn paint_dashed_rounded_rect(
                 period - dist_in_period
             };
             let step = remaining_in_phase.min(seg_len - cursor);
+            if step <= 1e-6 {
+                break;
+            }
             let p0 = a + dir * cursor;
             let p1 = a + dir * (cursor + step);
 
@@ -636,6 +642,7 @@ pub fn paint_dashed_rounded_rect(
                 } else {
                     current_dash.clear();
                 }
+                dist_in_period = dash;
             }
             if dist_in_period >= period - 1e-4 {
                 dist_in_period = 0.0;

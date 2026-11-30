@@ -14,11 +14,13 @@
 //!    drag methods are never invoked by AppKit.
 //! 2. Attach spec-compliant `NSDraggingDestination` methods (`draggingEntered:`,
 //!    `draggingUpdated:`, `draggingExited:`, `draggingEnded:`, `prepareForDragOperation:`,
-//!    `performDragOperation:`) directly onto `WinitView` (`contentView`) with exact
-//!    AppKit ABI return types (`usize` for `NSDragOperation`, platform `ObjcBool` for `BOOL`).
+//!    `performDragOperation:`, `wantsPeriodicDraggingUpdates`) directly onto `WinitView`
+//!    (`contentView`) via `class_replaceMethod` with exact AppKit ABI return types
+//!    (`usize` for `NSDragOperation`, platform `ObjcBool` for `BOOL`).
 //! 3. Read dragged files via the modern, non-deprecated `NSPasteboardTypeFileURL`
 //!    (`public.file-url`) + `NSURL::filePathURL` API (resolving `file:///.file/id=...`
-//!    Finder file reference URLs cleanly), with full null checks and `catch_unwind` guards.
+//!    Finder file reference URLs cleanly), inside an Objective-C autorelease pool with
+//!    full null checks and `catch_unwind` guards.
 //! 4. Deliver hover/drop state via a lock-protected queue + `egui::Context::request_repaint()`,
 //!    never re-entering `winit`'s event handler synchronously.
 
@@ -58,6 +60,11 @@ mod imp {
     const OBJC_NO: ObjcBool = 0;
 
     #[cfg(target_arch = "aarch64")]
+    const BOOL_ENC_ARG0: *const c_char = c"B@:".as_ptr();
+    #[cfg(not(target_arch = "aarch64"))]
+    const BOOL_ENC_ARG0: *const c_char = c"c@:".as_ptr();
+
+    #[cfg(target_arch = "aarch64")]
     const BOOL_ENC_ARG1: *const c_char = c"B@:@".as_ptr();
     #[cfg(not(target_arch = "aarch64"))]
     const BOOL_ENC_ARG1: *const c_char = c"c@:@".as_ptr();
@@ -65,19 +72,40 @@ mod imp {
     // `NSDragOperation`: `NSUInteger` (64-bit unsigned on both arm64 and x86_64).
     const NS_DRAG_OPERATION_NONE: usize = 0;
     const NS_DRAG_OPERATION_COPY: usize = 1;
+    const NS_DRAG_OPERATION_GENERIC: usize = 4;
 
     #[link(name = "objc")]
     extern "C" {
         fn objc_getClass(name: *const c_char) -> *mut c_void;
         fn object_getClass(obj: *mut c_void) -> *mut c_void;
         fn sel_registerName(name: *const c_char) -> *const c_void;
-        fn class_addMethod(
+        fn class_replaceMethod(
             cls: *mut c_void,
             name: *const c_void,
             imp: *const c_void,
             types: *const c_char,
-        ) -> ObjcBool;
+        ) -> *const c_void;
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
         fn objc_msgSend();
+    }
+
+    struct AutoreleasePoolGuard(*mut c_void);
+
+    impl AutoreleasePoolGuard {
+        #[inline]
+        unsafe fn new() -> Self {
+            Self(objc_autoreleasePoolPush())
+        }
+    }
+
+    impl Drop for AutoreleasePoolGuard {
+        #[inline]
+        fn drop(&mut self) {
+            unsafe {
+                objc_autoreleasePoolPop(self.0);
+            }
+        }
     }
 
     #[derive(Default)]
@@ -160,9 +188,28 @@ mod imp {
         msg_send_1_ptr(cls, sel, s.as_ptr().cast())
     }
 
+    /// Selects an accepted `NSDragOperation` intersected with the drag source's mask.
+    unsafe fn accepted_drag_operation(sender: *mut c_void) -> usize {
+        if sender.is_null() {
+            return NS_DRAG_OPERATION_NONE;
+        }
+        let mask = msg_send_0_usize(
+            sender,
+            sel_registerName(c"draggingSourceOperationMask".as_ptr()),
+        );
+        if (mask & NS_DRAG_OPERATION_COPY) != 0 {
+            NS_DRAG_OPERATION_COPY
+        } else if (mask & NS_DRAG_OPERATION_GENERIC) != 0 {
+            NS_DRAG_OPERATION_GENERIC
+        } else {
+            NS_DRAG_OPERATION_NONE
+        }
+    }
+
     /// Safely extracts POSIX file paths from `id<NSDraggingInfo>` using modern
     /// `NSPasteboardTypeFileURL` (`public.file-url`) and `NSURL::filePathURL`.
     unsafe fn extract_dragged_paths(sender: *mut c_void) -> Vec<PathBuf> {
+        let _pool = AutoreleasePoolGuard::new();
         let mut paths = Vec::new();
         if sender.is_null() {
             return paths;
@@ -211,10 +258,13 @@ mod imp {
                 continue;
             }
             // Finder often supplies file reference URLs (`file:///.file/id=...`);
-            // `filePathURL` resolves them to standard POSIX paths.
+            // `filePathURL` resolves valid file URLs to standard POSIX paths and returns
+            // `nil` for non-file or broken reference URLs.
             let resolved = msg_send_0(url, sel_file_path_url);
-            let target_url = if resolved.is_null() { url } else { resolved };
-            let path_ns = msg_send_0(target_url, sel_path);
+            if resolved.is_null() {
+                continue;
+            }
+            let path_ns = msg_send_0(resolved, sel_path);
             if path_ns.is_null() {
                 continue;
             }
@@ -237,21 +287,43 @@ mod imp {
         }
     }
 
+    fn clear_hovered_state() {
+        if let Ok(mut st) = shared_state().lock() {
+            if !st.hovered_files.is_empty() {
+                st.hovered_files.clear();
+                request_repaint_from_state(&st);
+            }
+        }
+    }
+
+    extern "C" fn wants_periodic_dragging_updates(
+        _this: *mut c_void,
+        _cmd: *const c_void,
+    ) -> ObjcBool {
+        OBJC_NO
+    }
+
     extern "C" fn dragging_entered(
         _this: *mut c_void,
         _cmd: *const c_void,
         sender: *mut c_void,
     ) -> usize {
         catch_unwind(AssertUnwindSafe(|| unsafe {
+            let op = accepted_drag_operation(sender);
+            if op == NS_DRAG_OPERATION_NONE {
+                clear_hovered_state();
+                return NS_DRAG_OPERATION_NONE;
+            }
             let paths = extract_dragged_paths(sender);
             if paths.is_empty() {
+                clear_hovered_state();
                 return NS_DRAG_OPERATION_NONE;
             }
             if let Ok(mut st) = shared_state().lock() {
                 st.hovered_files = paths;
                 request_repaint_from_state(&st);
             }
-            NS_DRAG_OPERATION_COPY
+            op
         }))
         .unwrap_or(NS_DRAG_OPERATION_NONE)
     }
@@ -262,12 +334,17 @@ mod imp {
         sender: *mut c_void,
     ) -> usize {
         catch_unwind(AssertUnwindSafe(|| unsafe {
+            let op = accepted_drag_operation(sender);
+            if op == NS_DRAG_OPERATION_NONE {
+                clear_hovered_state();
+                return NS_DRAG_OPERATION_NONE;
+            }
             let has_hovered = shared_state()
                 .lock()
                 .map(|st| !st.hovered_files.is_empty())
                 .unwrap_or(false);
             if has_hovered {
-                return NS_DRAG_OPERATION_COPY;
+                return op;
             }
             let paths = extract_dragged_paths(sender);
             if paths.is_empty() {
@@ -277,7 +354,7 @@ mod imp {
                 st.hovered_files = paths;
                 request_repaint_from_state(&st);
             }
-            NS_DRAG_OPERATION_COPY
+            op
         }))
         .unwrap_or(NS_DRAG_OPERATION_NONE)
     }
@@ -287,14 +364,7 @@ mod imp {
         _cmd: *const c_void,
         _sender: *mut c_void,
     ) {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            if let Ok(mut st) = shared_state().lock() {
-                if !st.hovered_files.is_empty() {
-                    st.hovered_files.clear();
-                    request_repaint_from_state(&st);
-                }
-            }
-        }));
+        let _ = catch_unwind(AssertUnwindSafe(clear_hovered_state));
     }
 
     extern "C" fn dragging_ended(
@@ -302,14 +372,7 @@ mod imp {
         _cmd: *const c_void,
         _sender: *mut c_void,
     ) {
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            if let Ok(mut st) = shared_state().lock() {
-                if !st.hovered_files.is_empty() {
-                    st.hovered_files.clear();
-                    request_repaint_from_state(&st);
-                }
-            }
-        }));
+        let _ = catch_unwind(AssertUnwindSafe(clear_hovered_state));
     }
 
     extern "C" fn prepare_for_drag_operation(
@@ -319,7 +382,11 @@ mod imp {
     ) -> ObjcBool {
         catch_unwind(AssertUnwindSafe(|| unsafe {
             let has_files = !extract_dragged_paths(sender).is_empty();
-            if has_files { OBJC_YES } else { OBJC_NO }
+            if !has_files {
+                clear_hovered_state();
+                return OBJC_NO;
+            }
+            OBJC_YES
         }))
         .unwrap_or(OBJC_NO)
     }
@@ -360,6 +427,8 @@ mod imp {
         }
 
         unsafe {
+            let _pool = AutoreleasePoolGuard::new();
+
             // 1. Disable `NSWindow`-level drag registration so `winit`'s buggy
             //    `WinitWindowDelegate` drag callbacks are never invoked.
             let ns_window = msg_send_0(ns_view, sel_registerName(c"window".as_ptr()));
@@ -367,43 +436,49 @@ mod imp {
                 msg_send_0_void(ns_window, sel_registerName(c"unregisterDraggedTypes".as_ptr()));
             }
 
-            // 2. Attach spec-compliant `NSDraggingDestination` methods to `WinitView`.
+            // 2. Attach/replace spec-compliant `NSDraggingDestination` methods on `WinitView`.
             let view_cls = object_getClass(ns_view);
             if view_cls.is_null() {
                 return;
             }
 
-            let _ = class_addMethod(
+            let _ = class_replaceMethod(
+                view_cls,
+                sel_registerName(c"wantsPeriodicDraggingUpdates".as_ptr()),
+                wants_periodic_dragging_updates as *const () as *const c_void,
+                BOOL_ENC_ARG0,
+            );
+            let _ = class_replaceMethod(
                 view_cls,
                 sel_registerName(c"draggingEntered:".as_ptr()),
                 dragging_entered as *const () as *const c_void,
                 c"Q@:@".as_ptr(),
             );
-            let _ = class_addMethod(
+            let _ = class_replaceMethod(
                 view_cls,
                 sel_registerName(c"draggingUpdated:".as_ptr()),
                 dragging_updated as *const () as *const c_void,
                 c"Q@:@".as_ptr(),
             );
-            let _ = class_addMethod(
+            let _ = class_replaceMethod(
                 view_cls,
                 sel_registerName(c"draggingExited:".as_ptr()),
                 dragging_exited as *const () as *const c_void,
                 c"v@:@".as_ptr(),
             );
-            let _ = class_addMethod(
+            let _ = class_replaceMethod(
                 view_cls,
                 sel_registerName(c"draggingEnded:".as_ptr()),
                 dragging_ended as *const () as *const c_void,
                 c"v@:@".as_ptr(),
             );
-            let _ = class_addMethod(
+            let _ = class_replaceMethod(
                 view_cls,
                 sel_registerName(c"prepareForDragOperation:".as_ptr()),
                 prepare_for_drag_operation as *const () as *const c_void,
                 BOOL_ENC_ARG1,
             );
-            let _ = class_addMethod(
+            let _ = class_replaceMethod(
                 view_cls,
                 sel_registerName(c"performDragOperation:".as_ptr()),
                 perform_drag_operation as *const () as *const c_void,
@@ -478,12 +553,17 @@ pub fn is_supported_drop_path(path: &std::path::Path) -> bool {
     is_supported_audio_path(path) || crate::project::is_project_path(path)
 }
 
-/// Picks the best file to load from a list of dropped paths (preferring a `.beatcheck` project or supported audio file).
-pub fn pick_dropped_audio_file(paths: &[PathBuf]) -> Option<PathBuf> {
+/// Returns the highest-priority supported path (`.beatcheck` first, then supported audio).
+pub fn preferred_supported_drop_path(paths: &[PathBuf]) -> Option<&PathBuf> {
     paths
         .iter()
         .find(|p| crate::project::is_project_path(p))
         .or_else(|| paths.iter().find(|p| is_supported_audio_path(p)))
+}
+
+/// Picks the best file to load from a list of dropped paths (preferring a `.beatcheck` project or supported audio file).
+pub fn pick_dropped_audio_file(paths: &[PathBuf]) -> Option<PathBuf> {
+    preferred_supported_drop_path(paths)
         .or_else(|| paths.first())
         .cloned()
 }
@@ -493,7 +573,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recognizes_supported_audio_extensions_case_insensitively() {
+    fn recognizes_supported_audio_and_project_extensions_case_insensitively() {
         assert!(is_supported_audio_path(std::path::Path::new("track.mp3")));
         assert!(is_supported_audio_path(std::path::Path::new("TRACK.MP3")));
         assert!(is_supported_audio_path(std::path::Path::new("/Users/me/song.wav")));
@@ -504,10 +584,16 @@ mod tests {
         assert!(!is_supported_audio_path(std::path::Path::new("notes.txt")));
         assert!(!is_supported_audio_path(std::path::Path::new("video.mp4")));
         assert!(!is_supported_audio_path(std::path::Path::new("no_extension")));
+        assert!(!is_supported_audio_path(std::path::Path::new("edit.beatcheck")));
+
+        assert!(is_supported_drop_path(std::path::Path::new("edit.beatcheck")));
+        assert!(is_supported_drop_path(std::path::Path::new("EDIT.BEATCHECK")));
+        assert!(is_supported_drop_path(std::path::Path::new("song.mp3")));
+        assert!(!is_supported_drop_path(std::path::Path::new("notes.txt")));
     }
 
     #[test]
-    fn picks_supported_audio_file_first() {
+    fn picks_project_then_supported_audio_file_first() {
         let paths = vec![
             PathBuf::from("readme.txt"),
             PathBuf::from("song.mp3"),
@@ -515,7 +601,21 @@ mod tests {
         ];
         assert_eq!(pick_dropped_audio_file(&paths), Some(PathBuf::from("song.mp3")));
 
+        let mixed = vec![
+            PathBuf::from("song.mp3"),
+            PathBuf::from("song.beatcheck"),
+        ];
+        assert_eq!(
+            preferred_supported_drop_path(&mixed),
+            Some(&PathBuf::from("song.beatcheck"))
+        );
+        assert_eq!(
+            pick_dropped_audio_file(&mixed),
+            Some(PathBuf::from("song.beatcheck"))
+        );
+
         let fallback = vec![PathBuf::from("notes.txt")];
+        assert_eq!(preferred_supported_drop_path(&fallback), None);
         assert_eq!(
             pick_dropped_audio_file(&fallback),
             Some(PathBuf::from("notes.txt"))

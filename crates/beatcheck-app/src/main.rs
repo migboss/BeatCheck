@@ -32,7 +32,8 @@ fn main() -> eframe::Result<()> {
             .with_icon(Arc::new(brand::load_window_icon()))
             .with_inner_size([1380.0, 820.0])
             .with_min_inner_size([980.0, 620.0])
-            .with_drag_and_drop(true),
+            // On macOS, `macos_drop::install` attaches a safe NSDraggingDestination directly on WinitView.
+            .with_drag_and_drop(!cfg!(target_os = "macos")),
         ..Default::default()
     };
 

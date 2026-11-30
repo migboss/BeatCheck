@@ -354,14 +354,50 @@ fn draw_shortcut_row(ui: &mut Ui, key: &str, action: &str) {
     ui.add_space(2.0);
 }
 
-/// Sleek, centered Obsidian & Electric Violet analyzing card (no harsh background circles).
-pub fn draw_analyzing_screen(ui: &mut Ui, filename: &str, progress: f32, stage: &str) {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadingKind {
+    AnalyzeTrack,
+    OpenProject,
+    RelinkAudio,
+}
+
+/// Sleek, centered Obsidian & Electric Violet analyzing / loading card (no harsh background circles).
+pub fn draw_analyzing_screen(
+    ui: &mut Ui,
+    kind: LoadingKind,
+    filename: &str,
+    progress: f32,
+    stage: &str,
+) {
     let avail = ui.available_size();
     let card_w = 480.0f32.min(avail.x - 40.0).max(320.0);
     let card_h = 270.0f32;
     let left_pad = ((avail.x - card_w) * 0.5).max(16.0);
     let top_pad = ((avail.y - card_h) * 0.45).max(24.0);
     let clamped = progress.clamp(0.02, 1.0);
+
+    let header_title = match kind {
+        LoadingKind::AnalyzeTrack => "Analyzing Track",
+        LoadingKind::OpenProject => "Opening Project",
+        LoadingKind::RelinkAudio => "Relinking Audio",
+    };
+    let steps: [(f32, &str, &str); 3] = match kind {
+        LoadingKind::AnalyzeTrack => [
+            (0.15, "01", "Decode audio & build multi-band waveform"),
+            (0.75, "02", "Beat This! neural beat & downbeat inference"),
+            (0.98, "03", "Detect energy drops & build beat grid"),
+        ],
+        LoadingKind::OpenProject => [
+            (0.30, "01", "Load saved markers, grid & export settings"),
+            (0.70, "02", "Decode linked audio track"),
+            (0.96, "03", "Rebuild high-resolution multi-band waveform"),
+        ],
+        LoadingKind::RelinkAudio => [
+            (0.45, "01", "Decode relinked audio track"),
+            (0.85, "02", "Rebuild high-resolution multi-band waveform"),
+            (0.98, "03", "Sync saved markers to audio playback"),
+        ],
+    };
 
     ui.add_space(top_pad);
     ui.horizontal(|ui| {
@@ -384,7 +420,7 @@ pub fn draw_analyzing_screen(ui: &mut Ui, filename: &str, progress: f32, stage: 
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 3.0;
                             ui.label(
-                                RichText::new("Analyzing Track")
+                                RichText::new(header_title)
                                     .font(brand::font_display_bold(18.0))
                                     .color(brand::TEXT),
                             );
@@ -431,11 +467,6 @@ pub fn draw_analyzing_screen(ui: &mut Ui, filename: &str, progress: f32, stage: 
                         .inner_margin(Margin::symmetric(14, 12))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
-                                let steps = [
-                                    (0.15, "01", "Decode audio & build multi-band waveform"),
-                                    (0.75, "02", "Beat This! neural beat & downbeat inference"),
-                                    (0.98, "03", "Detect energy drops & build beat grid"),
-                                ];
                                 for (idx, (done_at, num, label)) in steps.iter().enumerate() {
                                     let prev_done = if idx == 0 { 0.0 } else { steps[idx - 1].0 };
                                     let is_done = clamped >= *done_at;
